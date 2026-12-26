@@ -4,7 +4,7 @@
 #   1. 安装 cfst 二进制、IP 段和更新脚本到 /usr/local/lib/cfst-hosts/
 #   2. 写入目标配置 /etc/cfst-hosts.targets（如已存在则保留）
 #   3. 安装 systemd timer（无 systemd 时回退 /etc/cron.d），每 6 小时执行
-#   4. 立即执行一次测速并更新 /etc/hosts
+#   4. 立即执行一次测速并更新 /etc/hosts（测速无结果时自动重试一次）
 #
 # 用法：
 #   sudo bash script/install_cfst_hosts_auto.sh
@@ -13,6 +13,10 @@
 #   # >>> cfst-hosts (managed) >>> ... # <<< cfst-hosts (managed) <<<
 # 修改目标域名/测速地址：编辑 /etc/cfst-hosts.targets 后重新运行
 #   sudo /usr/local/lib/cfst-hosts/update.sh
+#
+# 注意：cloudflared 在启动时读取 region1/2.v2.argotunnel.com，
+# 运行中的 cloudflared 不会自动重新读取 hosts；需要时手动执行：
+#   sudo systemctl restart cloudflared
 # ------------------------------------------------------------------
 set -euo pipefail
 
@@ -77,15 +81,18 @@ install -m 755 "$SCRIPT_DIR/cfst_hosts_auto.sh" "$INSTALL_DIR/update.sh"
 if [[ ! -f "$CONF_FILE" ]]; then
   cat > "$CONF_FILE" <<'EOF'
 # cfst-hosts 目标配置
-# 每行一条：label|domain[,domain...]|https://测速地址/
-# 测速地址必须走 Cloudflare，且对 HEAD 请求返回 200/301/302。
+# 每行一条：label|domain[,domain...]|spec
+# spec 为 https://测速地址 或 tcp://IPv4/CIDR:PORT。
+# HTTP 模式的测速地址必须走 Cloudflare，且对 HEAD 请求返回 200/301/302。
 #
-# 1) 本地到 api.tokenrouter.com 的 Cloudflare 节点
+# 1) 本地到 api.tokenrouter.com 的 Cloudflare 边缘节点（按地区优先）
 api-tokenrouter|api.tokenrouter.com|https://api.tokenrouter.com/
 #
-# 2) 本地到本机 Cloudflare Tunnel 暴露的服务端域名
-#    如果隧道对外服务的域名不是 dsh.crtf.fun，把这一行改成实际域名即可。
-cloudflare-tunnel|dsh.crtf.fun|https://dsh.crtf.fun/
+# 2) cloudflared 出站连接 Cloudflare Tunnel 的边缘节点
+#    region1/region2 是 cloudflared 通过 SRV 发现的隧道节点域名。
+#    这里扫描对应的 /24，按 TCP 7844 延迟选出最快的 4 个 IP。
+tunnel-region1|region1.v2.argotunnel.com|tcp://198.41.192.0/24:7844
+tunnel-region2|region2.v2.argotunnel.com|tcp://198.41.200.0/24:7844
 EOF
   chmod 644 "$CONF_FILE"
   echo "已写入目标配置 $CONF_FILE"
@@ -106,6 +113,8 @@ After=network-online.target
 Type=oneshot
 Environment=CFST_ALLOWED_COLO=HKG,SIN,NRT,KIX
 Environment=CFST_RUN_TIMEOUT=900
+Environment=CFST_TCP_TOP_N=4
+Environment=CFST_ATTEMPTS=2
 ExecStart=/usr/local/lib/cfst-hosts/update.sh
 TimeoutStartSec=45min
 Nice=10
@@ -136,11 +145,14 @@ EOF
 fi
 
 # 4. 立即执行一次。
-echo "首次执行测速并更新 hosts（两个目标通常需要 2~5 分钟）..."
+echo "首次执行测速并更新 hosts（默认三个目标通常需要 1~3 分钟）..."
 if "$INSTALL_DIR/update.sh"; then
   echo
   echo "首次更新成功。当前受管区块："
   awk '/^# >>> cfst-hosts \(managed\) >>>$/{f=1} f{print} /^# <<< cfst-hosts \(managed\) <<<$/{f=0}' /etc/hosts
+  echo
+  echo "提示：运行中的 cloudflared 不会自动重新读取 hosts；"
+  echo "      要让隧道立即使用新的 region1/2 节点，请执行：sudo systemctl restart cloudflared"
 else
   echo "首次更新失败：未修改 /etc/hosts。可稍后重试：sudo $INSTALL_DIR/update.sh" >&2
   exit 1
